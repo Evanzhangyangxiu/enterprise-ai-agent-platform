@@ -111,14 +111,18 @@ jobs:
         # 后面的部署 job 依赖这一步，自然不会发生——漏洞拦在发布之前。
         timeout-minutes: 15
         run: |
-          # --ignore-unfixed：只报"已经有修复版本"的漏洞。
-          # 不加这个，基础镜像里大量上游还没修的 CVE 会把结果淹没，
-          # 最后只能整体忽略，等于没扫。
-          # 挂 docker.sock 是为了让容器里的 trivy 直接分析本机构建好的镜像，
-          # 不必再推一次或导出 tar。
+          # 漏洞库约 140MB，两个坑都踩过了：
+          #   1. trivy 默认从 mirror.gcr.io（Google 镜像站）拉 DB，国内基本不可达，
+          #      实测 69 秒零字节；改用原源 ghcr.io 后 16MB/s、14 秒下完。
+          #   2. docker run --rm 每次都是全新容器，不挂卷就等于每轮重下 140MB。
+          # 所以两件事一起做：显式指定 DB 源 + 挂命名卷做持久缓存。
+          # trivy 默认 12 小时才检查更新，正常情况下后续扫描直接命中缓存。
+          docker volume create trivy-cache >/dev/null
           docker run --rm \
             -v /var/run/docker.sock:/var/run/docker.sock \
+            -v trivy-cache:/root/.cache/trivy \
             -e TRIVY_TIMEOUT=10m \
+            -e TRIVY_DB_REPOSITORY=ghcr.io/aquasecurity/trivy-db \
             aquasec/trivy:latest image \
             --scanners vuln \
             --severity HIGH,CRITICAL \
