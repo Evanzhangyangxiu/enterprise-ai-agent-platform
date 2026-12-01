@@ -23,6 +23,10 @@ jobs:
   health:
     name: 可用性探测
     runs-on: self-hosted
+    # 每 5 分钟跑一次，和 CI 抢同一个 runner（单并发）。
+    # 正常 5 秒内结束，但没有超时保护的话，一次卡住就会把整条 CI 堵死。
+    # 2 分钟足够覆盖"3 次探测 × (5 秒超时 + 10 秒间隔)"的最坏情况。
+    timeout-minutes: 2
     steps:
       - name: 探测健康接口
         run: |

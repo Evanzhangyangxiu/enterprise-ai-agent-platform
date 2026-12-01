@@ -25,6 +25,11 @@ jobs:
   test:
     name: 1. 测试
     runs-on: self-hosted
+    # 超时是必须的：runner 是单并发，一个 job 卡住会堵死后面所有 job。
+    # GitHub 默认给 360 分钟（6 小时），实测表现是"runner 连着但一直不领活"，
+    # 页面上只显示 Waiting for a runner，极难排查。这里压到 15 分钟，
+    # 正常跑完只要十几秒，给足余量又不至于长期占位。
+    timeout-minutes: 15
     steps:
       # 自愈：上一次 job 若在容器内以 root 生成过 __pycache__，
       # 会让 checkout 的清理步骤 EACCES 失败。这里先用容器（root）删掉。
@@ -66,6 +71,9 @@ jobs:
     needs: test
     if: github.event_name == 'push'
     runs-on: self-hosted
+    # 构建 + 扫描。改了 apt 层时构建约 90 秒，扫描命中缓存约 10 秒；
+    # 30 分钟足够覆盖首次构建（apt upgrade + pip 全量）这种最慢情况。
+    timeout-minutes: 30
     permissions:
       contents: read
       packages: write
@@ -94,8 +102,20 @@ jobs:
 
       - name: 登录 GHCR
         run: |
-          echo "${{ secrets.GITHUB_TOKEN }}" | \
-            docker login "$REGISTRY" -u "${{ github.actor }}" --password-stdin
+          # 必须重试：runner 在国内，到 ghcr.io 的链路会偶发 TLS 握手超时
+          # （实测过 Get "https://ghcr.io/v2/": net/http: TLS handshake timeout），
+          # 一次网络抖动就把整条流水线打红，纯属浪费一轮构建。
+          for i in 1 2 3; do
+            if echo "${{ secrets.GITHUB_TOKEN }}" | \
+               docker login "$REGISTRY" -u "${{ github.actor }}" --password-stdin; then
+              echo "登录成功（第 ${i} 次尝试）"
+              exit 0
+            fi
+            echo "第 ${i}/3 次登录失败，5 秒后重试..."
+            sleep 5
+          done
+          echo "::error::GHCR 登录连续 3 次失败，检查网络或 token 权限"
+          exit 1
 
       - name: 构建镜像
         run: |
@@ -156,6 +176,9 @@ jobs:
     needs: build-and-push
     if: github.event_name == 'push'
     runs-on: self-hosted
+    # 部署含 20 秒观察期、最多 20 次验活重试、可能触发的回滚，
+    # 正常 1 分钟内完成。20 分钟是防止某一步卡住长期占用 runner。
+    timeout-minutes: 20
     # 拉取 GHCR 私有镜像需要 packages: read
     permissions:
       contents: read
@@ -211,8 +234,18 @@ jobs:
 
       - name: 登录 GHCR（拉取私有镜像）
         run: |
-          echo "${{ secrets.GITHUB_TOKEN }}" | \
-            docker login "$REGISTRY" -u "${{ github.actor }}" --password-stdin
+          # 同 build job：到 ghcr.io 偶发 TLS 握手超时，重试 3 次再判失败
+          for i in 1 2 3; do
+            if echo "${{ secrets.GITHUB_TOKEN }}" | \
+               docker login "$REGISTRY" -u "${{ github.actor }}" --password-stdin; then
+              echo "登录成功（第 ${i} 次尝试）"
+              exit 0
+            fi
+            echo "第 ${i}/3 次登录失败，5 秒后重试..."
+            sleep 5
+          done
+          echo "::error::GHCR 登录连续 3 次失败，检查网络或 token 权限"
+          exit 1
 
       - name: 执行部署
         run: |
