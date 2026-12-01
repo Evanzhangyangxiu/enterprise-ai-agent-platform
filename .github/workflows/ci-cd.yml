@@ -1,0 +1,152 @@
+name: CI/CD Pipeline
+
+# 触发条件：推送 / PR 到主分支，也支持手动触发
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+# 同一分支的上一次流水线还没跑完时排队，避免两个部署同时改容器
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+  APP_DIR: /opt/enterprise-ai-agent
+  PIP_INDEX: https://pypi.tuna.tsinghua.edu.cn/simple
+
+jobs:
+  # ============================================================
+  # 1. 测试：语法检查 + 依赖安装 + 接口冒烟
+  # ============================================================
+  test:
+    name: 1. 测试
+    runs-on: self-hosted
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 语法检查 + 依赖安装 + 冒烟测试
+        run: |
+          docker run --rm \
+            -v "$PWD":/src \
+            -w /src \
+            -v ci-pip-cache:/root/.cache/pip \
+            python:3.12-slim \
+            sh -c "
+              set -e
+              python -m compileall -q app
+              echo '--- 语法检查通过 ---'
+              pip install -q -i ${{ env.PIP_INDEX }} -r requirements.txt
+              echo '--- 依赖安装完成 ---'
+              python deploy/scripts/ci-smoke-test.py
+            "
+
+  # ============================================================
+  # 2. 构建并推送镜像到 GHCR
+  # ============================================================
+  build-and-push:
+    name: 2. 构建镜像并推送
+    needs: test
+    if: github.event_name == 'push'
+    runs-on: self-hosted
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.vars.outputs.image }}
+      tag: ${{ steps.vars.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 计算镜像名与版本标签
+        id: vars
+        run: |
+          # GHCR 要求仓库名全小写，GitHub 用户名可能含大写
+          IMAGE="${REGISTRY}/${GITHUB_REPOSITORY,,}"
+          TAG="${GITHUB_SHA::12}"
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "镜像: $IMAGE:$TAG"
+
+      - name: 登录 GHCR
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | \
+            docker login "$REGISTRY" -u "${{ github.actor }}" --password-stdin
+
+      - name: 构建镜像
+        run: |
+          docker build \
+            --build-arg PIP_INDEX_URL="${{ env.PIP_INDEX }}" \
+            -t "${{ steps.vars.outputs.image }}:${{ steps.vars.outputs.tag }}" \
+            -t "${{ steps.vars.outputs.image }}:latest" \
+            .
+          docker images --format 'table {{.Repository}}\t{{.Tag}}\t{{.Size}}' | head -5
+
+      - name: 推送镜像
+        run: |
+          docker push "${{ steps.vars.outputs.image }}:${{ steps.vars.outputs.tag }}"
+          docker push "${{ steps.vars.outputs.image }}:latest"
+
+  # ============================================================
+  # 3. 部署到生产（本机执行，含健康检查与失败回滚）
+  # ============================================================
+  deploy-production:
+    name: 3. 部署到生产
+    needs: build-and-push
+    if: github.event_name == 'push'
+    runs-on: self-hosted
+    env:
+      IMAGE: ${{ needs.build-and-push.outputs.image }}
+      TAG: ${{ needs.build-and-push.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 检查部署目录与 .env
+        run: |
+          set -e
+          if [ ! -d "$APP_DIR" ]; then
+            echo "::error::部署目录不存在: $APP_DIR（请先手动创建并 chown）"
+            exit 1
+          fi
+          if [ ! -w "$APP_DIR" ]; then
+            echo "::error::部署目录不可写: $APP_DIR（请 chown 给当前用户）"
+            exit 1
+          fi
+          if [ ! -f "$APP_DIR/.env" ]; then
+            echo "::error::$APP_DIR/.env 不存在，请先放一份生产配置"
+            exit 1
+          fi
+          echo "部署目录就绪: $APP_DIR"
+
+      - name: 同步部署产物
+        run: |
+          # --delete 让 APP_DIR 与仓库保持一致，但保留运行时文件
+          rsync -a --delete \
+            --exclude='.env' \
+            --exclude='.current_release' \
+            --exclude='.current_release.prev' \
+            --exclude='deploy.log' \
+            deploy/ "$APP_DIR"/
+          chmod +x "$APP_DIR"/scripts/*.sh
+          ls -la "$APP_DIR"
+
+      - name: 执行部署
+        run: |
+          cd "$APP_DIR"
+          API_IMAGE="$IMAGE" ./scripts/deploy.sh "$TAG"
+
+      - name: 发送通知
+        if: always()
+        run: |
+          cd "$APP_DIR"
+          if [ "${{ job.status }}" = "success" ]; then
+            ./scripts/notify.sh success "版本 $TAG 部署成功: $IMAGE"
+          else
+            ./scripts/notify.sh failure "版本 $TAG 部署失败，已尝试回滚"
+          fi
+        env:
+          DINGTALK_WEBHOOK: ${{ secrets.DINGTALK_WEBHOOK }}
+          FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}

@@ -15,8 +15,13 @@ WORKDIR /app
 
 COPY requirements.txt .
 
-RUN pip install --upgrade pip \
-    && pip install -r requirements.txt
+# PyPI 源可替换（国内网络访问 pypi.org 极慢时用镜像源）：
+#   docker compose build --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+# 生产/CI 环境保持默认官方源即可，无需改代码。
+ARG PIP_INDEX_URL=https://pypi.org/simple
+
+RUN pip install --upgrade pip -i ${PIP_INDEX_URL} \
+    && pip install -r requirements.txt -i ${PIP_INDEX_URL}
 
 COPY app ./app
 COPY deploy ./deploy
