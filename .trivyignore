@@ -13,3 +13,32 @@
 #     aquasec/trivy:latest image \
 #     --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
 #     <镜像:标签>
+
+
+# ============ 扫描器误报（有实证，不是"懒得修"）============
+#
+# CVE-2025-47273  setuptools PackageIndex 路径穿越（修复版 78.1.1）
+#
+# 判定日期：2026-12-01
+#
+# 三条实证，证明镜像里不存在该版本的 setuptools：
+#   1. docker export 导出镜像完整文件系统清单（无深度限制、无过滤），
+#      setuptools 只有 84.2.1 一份，不存在任何 70.3.0 的痕迹
+#   2. 全盘 grep 'Version: 70.3.0'（限 METADATA / PKG-INFO）无任何结果
+#   3. 基础镜像 python:3.12-slim 自身不含该版本；用 trivy 直接扫基础镜像，
+#      HIGH 只有 libzstd1，不报 setuptools
+#
+# 另外，该条在报告里挂在虚拟 target "Python" 上，而不是具体的
+# <path>/setuptools-*.dist-info/METADATA 路径——正常命中的 Python 包
+# 都会带完整路径，这条没有，属扫描器内部问题，镜像侧无法修复。
+#
+# 复核方式：
+#   docker create --name probe1 <镜像:标签>
+#   docker export probe1 | tar -t | grep -i setuptools
+#   docker rm -f probe1
+#   预期只有 usr/local/lib/python3.12/site-packages/setuptools-84.2.1*
+#
+# 撤销条件：升级 trivy 版本后先删掉下面这一行重扫（不挂 trivy-cache 卷，
+# 确保是全新分析）。若不再报，说明扫描器已修，本条永久移除。
+# 注意：本行只静音 CVE-2025-47273 这一条，setuptools 将来出现新 CVE 仍会被拦截。
+CVE-2025-47273

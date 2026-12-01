@@ -117,16 +117,22 @@ jobs:
           #   2. docker run --rm 每次都是全新容器，不挂卷就等于每轮重下 140MB。
           # 所以两件事一起做：显式指定 DB 源 + 挂命名卷做持久缓存。
           # trivy 默认 12 小时才检查更新，正常情况下后续扫描直接命中缓存。
+          #
+          # .trivyignore 必须显式挂进去：trivy 跑在容器里，容器内没有 workspace，
+          # 它不会自动找到仓库根目录的白名单文件。不挂就等于忽略清单完全失效。
+          test -f .trivyignore || touch .trivyignore
           docker volume create trivy-cache >/dev/null
           docker run --rm \
             -v /var/run/docker.sock:/var/run/docker.sock \
             -v trivy-cache:/root/.cache/trivy \
+            -v "$PWD/.trivyignore:/rules/.trivyignore:ro" \
             -e TRIVY_TIMEOUT=10m \
             -e TRIVY_DB_REPOSITORY=ghcr.io/aquasecurity/trivy-db \
             aquasec/trivy:latest image \
             --scanners vuln \
             --severity HIGH,CRITICAL \
             --ignore-unfixed \
+            --ignorefile /rules/.trivyignore \
             --no-progress \
             --exit-code 1 \
             "${{ steps.vars.outputs.image }}:${{ steps.vars.outputs.tag }}"
