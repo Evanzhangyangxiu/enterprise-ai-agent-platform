@@ -157,6 +157,7 @@ jobs:
             --exclude='.env' \
             --exclude='.current_release' \
             --exclude='.current_release.prev' \
+            --exclude='.last_failed_release' \
             --exclude='deploy.log' \
             deploy/ "$APP_DIR"/
           chmod +x "$APP_DIR"/scripts/*.sh

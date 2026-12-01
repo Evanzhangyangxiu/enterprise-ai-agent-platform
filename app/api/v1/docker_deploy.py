@@ -1,4 +1,4 @@
-from fastapi import APIRouter
+from fastapi import APIRouter,HTTPException
 
 from app.core.config import get_settings
 from app.core.health import build_health_report
@@ -13,6 +13,7 @@ router = APIRouter()
     response_model=ApiResponse[dict],
 )
 async def health() -> ApiResponse[dict]:
+    raise HTTPException(status_code=500, detail="故意故障：验证回滚")
     return ApiResponse[dict](
         data=build_health_report()
     )

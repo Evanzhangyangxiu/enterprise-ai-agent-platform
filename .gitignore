@@ -51,6 +51,7 @@ docker-compose.override.yml
 # ---------- 部署运行时状态（deploy.sh 生成，不入库）----------
 .current_release
 .current_release.prev
+.last_failed_release
 deploy.log
 
 # ---------- 本地工具产物 ----------

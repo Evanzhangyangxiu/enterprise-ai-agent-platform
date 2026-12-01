@@ -3,6 +3,10 @@
 #
 # 用法: ./deploy.sh <镜像标签>
 #   例: ./deploy.sh 20261201-001
+#
+# 两道关卡的顺序是有讲究的：
+#   拉起容器后先用 healthcheck.sh 做外部探活（能证明"对外真的可用"）；
+#   一旦失败就回滚，而回滚后的验活改用 verify.sh（容器级，不受坏探针影响）。
 set -euo pipefail
 
 APP_DIR="${APP_DIR:-/opt/enterprise-ai-agent}"
@@ -16,6 +20,22 @@ API_IMAGE="${API_IMAGE:-enterprise-ai-agent-api}"
 
 log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" | tee -a "$APP_DIR/deploy.log"; }
 
+# 统一失败出口：回滚并如实汇报回滚结果
+# 注意：即使回滚成功，部署本身仍是失败（脚本 exit 1），流水线标红是期望行为——
+# "回滚成功"只代表服务已恢复，不代表这次发布是好的。
+abort_with_rollback() {
+    local reason="$1"
+    log "错误: $reason"
+    log "触发自动回滚..."
+    if ./scripts/rollback.sh "$IMAGE_TAG"; then
+        log "回滚结果: 成功，服务已恢复到上一可用版本"
+    else
+        log "回滚结果: 失败，需要人工介入（详见 $APP_DIR/deploy.log）"
+    fi
+    log "========== 部署结束（失败，已回滚 $IMAGE_TAG）=========="
+    exit 1
+}
+
 cd "$APP_DIR" || { echo "目录不存在: $APP_DIR"; exit 1; }
 
 log "========== 开始部署 =========="
@@ -24,9 +44,13 @@ log "目标版本: $IMAGE_TAG"
 
 # 1. 把当前版本保存为"上一版本"，供回滚使用
 if [ -f "$STATE_FILE" ]; then
-    current="$(cat "$STATE_FILE")"
-    echo "$current" > "$PREV_FILE"
-    log "上一版本已记录: $current"
+    current="$(cat "$STATE_FILE" | tr -d '[:space:]')"
+    if [ -n "$current" ]; then
+        echo "$current" > "$PREV_FILE"
+        log "上一版本已记录: $current"
+    else
+        log "当前版本记录为空，跳过上一版本记录"
+    fi
 else
     log "首次部署，无历史版本"
 fi
@@ -34,27 +58,26 @@ fi
 export IMAGE_TAG API_IMAGE
 
 # 2. 拉取新镜像（把 pull 的原始输出也写进日志，便于排查认证/网络问题）
+#    这一步失败时容器还没被动过，运行态完全没受影响，因此不回滚——
+#    回滚反而会用同一个版本重建一次，制造"回滚成功"的错觉。
 log "拉取镜像: $API_IMAGE:$IMAGE_TAG"
 if ! docker compose -f "$COMPOSE_FILE" pull api 2>&1 | tee -a "$APP_DIR/deploy.log"; then
     log "错误: 镜像拉取失败"
-    ./scripts/rollback.sh || true
+    log "旧版本容器未受影响，无需回滚"
+    log "========== 部署结束（失败，未改动运行态）=========="
     exit 1
 fi
 
 # 3. 启动/更新容器
 log "启动容器..."
 if ! docker compose -f "$COMPOSE_FILE" up -d; then
-    log "错误: 容器启动失败"
-    ./scripts/rollback.sh || true
-    exit 1
+    abort_with_rollback "容器启动失败"
 fi
 
-# 4. 健康检查（不通过就回滚）
+# 4. 健康检查（外部探活，不通过就回滚）
 log "执行健康检查..."
 if ! ./scripts/healthcheck.sh; then
-    log "错误: 健康检查未通过，触发自动回滚"
-    ./scripts/rollback.sh || true
-    exit 1
+    abort_with_rollback "健康检查未通过"
 fi
 
 # 5. 只在成功后才更新"当前版本"

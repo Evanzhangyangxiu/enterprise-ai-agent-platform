@@ -25,7 +25,12 @@ for i in $(seq 1 "$MAX_RETRIES"); do
     code="${response##*$'\n'}"
     if [ -z "$code" ]; then code="000"; fi
 
-    if printf '%s' "$body" | grep -q '"status":"ok"'; then
+    # 判定条件：顶层 data.status 为 ok。
+    # 注意不能只 grep '"status":"ok"'：健康报告里 database / cache 各自也有 status 字段，
+    # 整体为 error 时子项仍是 ok，只查"存在 ok"会漏判（假通过）。
+    # 所以要求"有 ok"且"没有任何 error"。
+    if printf '%s' "$body" | grep -Eq '"status": *"ok"' \
+        && ! printf '%s' "$body" | grep -Eq '"status": *"error"'; then
         echo "[healthcheck] 通过（第 ${i} 次，HTTP ${code}）"
         exit 0
     fi
@@ -37,4 +42,6 @@ done
 echo "[healthcheck] 失败：${MAX_RETRIES} 次均未通过（最后 HTTP ${code}）"
 echo "[healthcheck] 最后一次响应: ${body:-<空>}"
 echo "[healthcheck] 排查提示: 000=端口不通, 500=服务内部错误, 200=已启动但业务状态异常"
+echo "[healthcheck] 若怀疑是本探针地址/网关配置写错，可用容器级复核确认真伪:"
+echo "[healthcheck]   ./scripts/verify.sh          # 只看服务本身是否健康，不依赖外部 URL"
 exit 1
