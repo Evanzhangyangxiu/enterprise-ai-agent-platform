@@ -155,13 +155,18 @@ jobs:
 
       - name: 同步部署产物
         run: |
-          # --delete 让 APP_DIR 与仓库保持一致，但保留运行时文件
+          # --delete 让 APP_DIR 与仓库保持一致，但必须保住运行时文件与目录，
+          # 否则每次部署都会把日志、上传文件、流量开关、版本状态一起清掉。
           rsync -a --delete \
             --exclude='.env' \
             --exclude='.current_release' \
             --exclude='.current_release.prev' \
             --exclude='.last_failed_release' \
+            --exclude='.active_slot' \
             --exclude='deploy.log' \
+            --exclude='active_upstream.conf' \
+            --exclude='logs' \
+            --exclude='storage' \
             deploy/ "$APP_DIR"/
           chmod +x "$APP_DIR"/scripts/*.sh
           ls -la "$APP_DIR"

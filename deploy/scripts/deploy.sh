@@ -1,89 +1,170 @@
 #!/usr/bin/env bash
-# 部署主流程：记录版本 → 拉镜像 → 启动 → 健康检查 → 失败自动回滚
+# 部署主流程（蓝绿）：起新色 → 验活 → 切流量 → 停旧色
 #
 # 用法: ./deploy.sh <镜像标签>
-#   例: ./deploy.sh 20261201-001
+#   例: ./deploy.sh f77b122ccbe7
 #
-# 两道关卡的顺序是有讲究的：
-#   拉起容器后先用 healthcheck.sh 做外部探活（能证明"对外真的可用"）；
-#   一旦失败就回滚，而回滚后的验活改用 verify.sh（容器级，不受坏探针影响）。
+# 与"就地重建"的本质差别：
+#   就地重建是"先拆后建"，拆完到建好之间对外是真空期（实测 84s+）。
+#   蓝绿是"先建后切"，新版本在后台起好、验活通过之后才切流量，
+#   切流量只是改 nginx 的 upstream 并 reload，毫秒级且不断连接。
+#
+# 失败时会怎样（这是蓝绿最大的好处）：
+#   任何一步失败，流量都还没切走，旧版本全程在对外服务。
+#   所以"新版本挂掉"根本不需要回滚动作——停掉半成品就行。
 set -euo pipefail
 
 APP_DIR="${APP_DIR:-/opt/enterprise-ai-agent}"
 IMAGE_TAG="${1:-latest}"
 STATE_FILE="$APP_DIR/.current_release"
 PREV_FILE="$STATE_FILE.prev"
-# 生产编排文件位于 production/ 子目录
+SLOT_FILE="$APP_DIR/.active_slot"
 COMPOSE_FILE="${COMPOSE_FILE:-production/docker-compose.yml}"
-# 镜像地址：本机构建时是本地名字，CI 部署时是 ghcr.io/owner/repo
 API_IMAGE="${API_IMAGE:-enterprise-ai-agent-api}"
+UPSTREAM_FILE="$APP_DIR/production/active_upstream.conf"
 
 log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" | tee -a "$APP_DIR/deploy.log"; }
 
-# 统一失败出口：回滚并如实汇报回滚结果
-# 注意：即使回滚成功，部署本身仍是失败（脚本 exit 1），流水线标红是期望行为——
-# "回滚成功"只代表服务已恢复，不代表这次发布是好的。
-abort_with_rollback() {
-    local reason="$1"
-    log "错误: $reason"
-    log "触发自动回滚..."
-    if ./scripts/rollback.sh "$IMAGE_TAG"; then
-        log "回滚结果: 成功，服务已恢复到上一可用版本"
-    else
-        log "回滚结果: 失败，需要人工介入（详见 $APP_DIR/deploy.log）"
-    fi
-    log "========== 部署结束（失败，已回滚 $IMAGE_TAG）=========="
-    exit 1
-}
-
 cd "$APP_DIR" || { echo "目录不存在: $APP_DIR"; exit 1; }
 
-log "========== 开始部署 =========="
+log "========== 开始部署（蓝绿）=========="
 log "镜像地址: $API_IMAGE"
 log "目标版本: $IMAGE_TAG"
 
-# 1. 把当前版本保存为"上一版本"，供回滚使用
+# ---------- 0. 确定当前活跃色与本次目标色 ----------
+# 注意 || true：set -o pipefail 下 cat 找不到文件会返回 1，让整个管道失败，
+# 赋值语句跟着失败，set -e 直接终止脚本——而且一句报错都不给，极难排查。
+# 首次部署时 .active_slot 本来就不存在，必须容错。
+ACTIVE_SLOT="$(cat "$SLOT_FILE" 2>/dev/null | tr -d '[:space:]' || true)"
+case "$ACTIVE_SLOT" in
+    blue) TARGET_SLOT="green" ;;
+    green) TARGET_SLOT="blue" ;;
+    *)
+        # 首次从"单容器就地部署"迁移到蓝绿：没有历史活跃色
+        ACTIVE_SLOT=""
+        TARGET_SLOT="blue"
+        log "未找到 .active_slot：按首次蓝绿部署处理（目标 blue，成功后清理旧的单容器）"
+        ;;
+esac
+log "活跃色: ${ACTIVE_SLOT:-<无，单容器旧架构>} → 本次部署到: ${TARGET_SLOT}"
+
+# ---------- 1. 记录上一版本，供回滚使用 ----------
+PREVIOUS_TAG=""
 if [ -f "$STATE_FILE" ]; then
-    current="$(cat "$STATE_FILE" | tr -d '[:space:]')"
-    if [ -n "$current" ]; then
-        echo "$current" > "$PREV_FILE"
-        log "上一版本已记录: $current"
-    else
-        log "当前版本记录为空，跳过上一版本记录"
+    PREVIOUS_TAG="$(cat "$STATE_FILE" 2>/dev/null | tr -d '[:space:]' || true)"
+    if [ -n "$PREVIOUS_TAG" ]; then
+        echo "$PREVIOUS_TAG" >"$PREV_FILE"
+        log "上一版本已记录: $PREVIOUS_TAG"
     fi
 else
     log "首次部署，无历史版本"
 fi
 
-export IMAGE_TAG API_IMAGE
+# ---------- 2. 保证流量开关文件存在 ----------
+# nginx 把宿主机这个文件以单文件方式挂进去。若宿主机上不存在，
+# Docker 会创建一个同名**目录**，nginx 直接起不来。
+mkdir -p "$(dirname "$UPSTREAM_FILE")"
+if [ ! -f "$UPSTREAM_FILE" ]; then
+    cat >"$UPSTREAM_FILE" <<EOF
+upstream active_api {
+    server ai-agent-api-${ACTIVE_SLOT:-$TARGET_SLOT}:8000;
+}
+EOF
+    log "已初始化 active_upstream.conf（指向 ${ACTIVE_SLOT:-$TARGET_SLOT}）"
+fi
 
-# 2. 拉取新镜像（把 pull 的原始输出也写进日志，便于排查认证/网络问题）
-#    这一步失败时容器还没被动过，运行态完全没受影响，因此不回滚——
-#    回滚反而会用同一个版本重建一次，制造"回滚成功"的错觉。
+# ---------- 3. 组织两色的镜像标签 ----------
+export API_IMAGE
+if [ "$TARGET_SLOT" = "blue" ]; then
+    export BLUE_TAG="$IMAGE_TAG"
+    export GREEN_TAG="${PREVIOUS_TAG:-$IMAGE_TAG}"
+else
+    export GREEN_TAG="$IMAGE_TAG"
+    export BLUE_TAG="${PREVIOUS_TAG:-$IMAGE_TAG}"
+fi
+
+# ---------- 4. 中间件 ----------
+log "确保中间件运行..."
+docker compose -f "$COMPOSE_FILE" up -d postgres redis 2>&1 | tee -a "$APP_DIR/deploy.log"
+
+# ---------- 5. 拉新镜像 ----------
+# 失败时容器完全没被动过，运行态不受影响，不回滚（回滚只会白转一圈）
 log "拉取镜像: $API_IMAGE:$IMAGE_TAG"
-if ! docker compose -f "$COMPOSE_FILE" pull api 2>&1 | tee -a "$APP_DIR/deploy.log"; then
+if ! docker compose -f "$COMPOSE_FILE" pull "api_${TARGET_SLOT}" 2>&1 | tee -a "$APP_DIR/deploy.log"; then
     log "错误: 镜像拉取失败"
     log "旧版本容器未受影响，无需回滚"
     log "========== 部署结束（失败，未改动运行态）=========="
     exit 1
 fi
 
-# 3. 启动/更新容器
-#    up -d 会同步等待 depends_on 的 service_healthy：新版本 api 若通不过健康检查，
-#    nginx 就一直等不到依赖，compose 会在等待超时后整条命令失败。
-#    这里把输出 tee 进日志，否则这段"为什么启动失败"的关键信息只留在 CI 控制台。
-log "启动容器..."
-if ! docker compose -f "$COMPOSE_FILE" up -d 2>&1 | tee -a "$APP_DIR/deploy.log"; then
-    abort_with_rollback "容器启动失败（常见原因：新版本 api 未通过健康检查，nginx 依赖因此等不到）"
+# ---------- 6. 起目标色容器（此时没有任何流量指向它）----------
+log "启动 ${TARGET_SLOT} 色容器（尚未接入流量）..."
+if ! docker compose -f "$COMPOSE_FILE" up -d --no-deps "api_${TARGET_SLOT}" 2>&1 | tee -a "$APP_DIR/deploy.log"; then
+    log "错误: 容器启动失败"
+    docker compose -f "$COMPOSE_FILE" stop "api_${TARGET_SLOT}" >/dev/null 2>&1 || true
+    log "旧版本仍在服务，无需回滚"
+    log "========== 部署结束（失败，未切流量）=========="
+    exit 1
 fi
 
-# 4. 健康检查（外部探活，不通过就回滚）
-log "执行健康检查..."
+# ---------- 7. 验活目标色（容器级，不碰外部探针）----------
+log "验活 ${TARGET_SLOT} 色..."
+if ! ./scripts/verify.sh "$IMAGE_TAG" "$TARGET_SLOT"; then
+    log "错误: 新版本验活未通过"
+    docker compose -f "$COMPOSE_FILE" stop "api_${TARGET_SLOT}" >/dev/null 2>&1 || true
+    log "${TARGET_SLOT} 色已停止；流量从未切走，旧版本全程在服务，对外无影响"
+    log "========== 部署结束（失败，未切流量）=========="
+    exit 1
+fi
+
+# ---------- 8. 确保网关运行（首次会因挂载变化重建一次）----------
+log "确保 nginx 运行..."
+if ! docker compose -f "$COMPOSE_FILE" up -d --no-deps nginx 2>&1 | tee -a "$APP_DIR/deploy.log"; then
+    log "错误: nginx 启动失败"
+    docker compose -f "$COMPOSE_FILE" stop "api_${TARGET_SLOT}" >/dev/null 2>&1 || true
+    exit 1
+fi
+
+# ---------- 9. 切流量 ----------
+if ! ./scripts/switch_traffic.sh "$TARGET_SLOT"; then
+    log "错误: 切流量失败，流量仍指向 ${ACTIVE_SLOT:-<旧单容器>}"
+    docker compose -f "$COMPOSE_FILE" stop "api_${TARGET_SLOT}" >/dev/null 2>&1 || true
+    log "========== 部署结束（失败，未切流量）=========="
+    exit 1
+fi
+
+# ---------- 10. 外部探活（这时才真正有意义：流量已经在新的上面）----------
+log "外部探活..."
 if ! ./scripts/healthcheck.sh; then
-    abort_with_rollback "健康检查未通过"
+    log "错误: 切流量后外部探活未通过，立刻切回"
+    if [ -n "$ACTIVE_SLOT" ]; then
+        ./scripts/switch_traffic.sh "$ACTIVE_SLOT" || log "严重: 切回失败，需要人工介入"
+        log "已切回 ${ACTIVE_SLOT} 色"
+    else
+        log "严重: 首次迁移且没有旧色可切回，需要人工介入"
+        log "  旧单容器可能还在跑，可手工把 $UPSTREAM_FILE 指回 ai-agent-api:8000 后 reload"
+    fi
+    docker compose -f "$COMPOSE_FILE" stop "api_${TARGET_SLOT}" >/dev/null 2>&1 || true
+    log "========== 部署结束（失败，已切回）=========="
+    exit 1
 fi
 
-# 5. 只在成功后才更新"当前版本"
-echo "$IMAGE_TAG" > "$STATE_FILE"
-log "部署成功: $IMAGE_TAG"
+# ---------- 11. 停旧色：只 stop 不 rm ----------
+# 容器和镜像都留着，回滚时 start 一下就能上岗，不必重新拉镜像。
+if [ -n "$ACTIVE_SLOT" ]; then
+    log "停止旧色 ${ACTIVE_SLOT}（容器保留，回滚可秒级恢复）"
+    docker compose -f "$COMPOSE_FILE" stop "api_${ACTIVE_SLOT}" 2>&1 | tee -a "$APP_DIR/deploy.log"
+fi
+
+# ---------- 12. 首次迁移：清理旧架构的单容器 ----------
+if [ -z "$ACTIVE_SLOT" ] && docker ps -a --format '{{.Names}}' | grep -qx 'ai-agent-api'; then
+    log "清理旧架构容器 ai-agent-api（已不属于当前编排，成为孤儿）"
+    docker rm -f ai-agent-api 2>&1 | tee -a "$APP_DIR/deploy.log" || true
+fi
+
+# ---------- 13. 写状态 ----------
+echo "$TARGET_SLOT" >"$SLOT_FILE"
+echo "$IMAGE_TAG" >"$STATE_FILE"
+log "部署成功: $IMAGE_TAG（${TARGET_SLOT} 色）"
+log "当前活跃色: $TARGET_SLOT"
 log "========== 部署结束 =========="
