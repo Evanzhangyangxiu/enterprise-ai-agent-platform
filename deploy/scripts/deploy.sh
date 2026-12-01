@@ -90,7 +90,10 @@ docker compose -f "$COMPOSE_FILE" up -d postgres redis 2>&1 | tee -a "$APP_DIR/d
 # ---------- 5. 拉新镜像 ----------
 # 失败时容器完全没被动过，运行态不受影响，不回滚（回滚只会白转一圈）
 log "拉取镜像: $API_IMAGE:$IMAGE_TAG"
-if ! docker compose -f "$COMPOSE_FILE" pull "api_${TARGET_SLOT}" 2>&1 | tee -a "$APP_DIR/deploy.log"; then
+# --quiet 同理：pull 的逐层进度会往 deploy.log 里灌几百行噪音，
+# 而这里 tee 进日志是有意为之的（要留下"为什么失败"的证据），
+# 所以更要把进度条过滤掉，只保留错误。
+if ! docker compose -f "$COMPOSE_FILE" pull --quiet "api_${TARGET_SLOT}" 2>&1 | tee -a "$APP_DIR/deploy.log"; then
     log "错误: 镜像拉取失败"
     log "旧版本容器未受影响，无需回滚"
     log "========== 部署结束（失败，未改动运行态）=========="

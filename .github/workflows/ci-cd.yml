@@ -108,8 +108,13 @@ jobs:
 
       - name: 推送镜像
         run: |
-          docker push "${{ steps.vars.outputs.image }}:${{ steps.vars.outputs.tag }}"
-          docker push "${{ steps.vars.outputs.image }}:latest"
+          # --quiet 必须加：docker push 每 100ms 刷新一次所有层进度，在终端里靠 ANSI
+          # 光标原地覆盖，但 Actions 日志没有 TTY，刷新会变成数千行 Waiting，
+          # 把真正有用的信息（digest、失败原因）淹没掉。
+          # -q 只保留最终 digest，失败时错误照常输出到 stderr。
+          docker push --quiet "${{ steps.vars.outputs.image }}:${{ steps.vars.outputs.tag }}"
+          docker push --quiet "${{ steps.vars.outputs.image }}:latest"
+          echo "已推送: ${{ steps.vars.outputs.image }}:${{ steps.vars.outputs.tag }}"
 
   # ============================================================
   # 3. 部署到生产（本机执行，含健康检查与失败回滚）
