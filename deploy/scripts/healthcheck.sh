@@ -4,7 +4,7 @@
 # 用法: ./healthcheck.sh [URL] [最大重试次数] [间隔秒数]
 set -euo pipefail
 
-URL="${1:-http://127.0.0.1:8080/api/v1/docker-deploy/health}"
+URL="${1:-http://192.0.0.1:8080/api/v1/docker-deploy/health}"
 MAX_RETRIES="${2:-30}"
 INTERVAL="${3:-2}"
 
