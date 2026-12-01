@@ -1,0 +1,15 @@
+# 漏洞白名单：每行一个 CVE 编号，trivy 扫描时会跳过它们。
+#
+# 只允许写"确认过、可接受、且暂时无法修复"的条目，比如：
+#   - 该漏洞的利用路径在本服务中不可达
+#   - 上游基础镜像还没发布修复版本，而我们已经用 --ignore-unfixed 排除了大部分
+#
+# 每条都请写清原因和复查日期，否则半年后没人敢删这个文件：
+#
+# CVE-2026-00000  # openssl 客户端证书校验绕过；本服务不启用双向 TLS；2026-Q3 复查
+#
+# 查看当前命中的漏洞清单：
+#   docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+#     aquasec/trivy:latest image \
+#     --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
+#     <镜像:标签>

@@ -106,6 +106,28 @@ jobs:
             .
           docker images --format 'table {{.Repository}}\t{{.Tag}}\t{{.Size}}' | head -5
 
+      - name: 扫描镜像漏洞
+        # 位置很关键：构建完、推送前。扫描不通过就不推镜像，
+        # 后面的部署 job 依赖这一步，自然不会发生——漏洞拦在发布之前。
+        timeout-minutes: 15
+        run: |
+          # --ignore-unfixed：只报"已经有修复版本"的漏洞。
+          # 不加这个，基础镜像里大量上游还没修的 CVE 会把结果淹没，
+          # 最后只能整体忽略，等于没扫。
+          # 挂 docker.sock 是为了让容器里的 trivy 直接分析本机构建好的镜像，
+          # 不必再推一次或导出 tar。
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            -e TRIVY_TIMEOUT=10m \
+            aquasec/trivy:latest image \
+            --scanners vuln \
+            --severity HIGH,CRITICAL \
+            --ignore-unfixed \
+            --no-progress \
+            --exit-code 1 \
+            "${{ steps.vars.outputs.image }}:${{ steps.vars.outputs.tag }}"
+          echo "漏洞扫描通过：无 HIGH / CRITICAL 级可修复漏洞"
+
       - name: 推送镜像
         run: |
           # --quiet 必须加：docker push 每 100ms 刷新一次所有层进度，在终端里靠 ANSI

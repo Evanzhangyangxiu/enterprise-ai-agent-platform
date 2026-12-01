@@ -61,3 +61,5 @@ deploy.log
 
 # ---------- 本地工具产物 ----------
 .workbuddy/
+# uv 解析时自动生成的锁文件；本项目依赖以 requirements.txt 为准
+uv.lock

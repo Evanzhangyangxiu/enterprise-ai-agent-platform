@@ -1,0 +1,63 @@
+name: Uptime Check
+
+# 部署那一刻做过健康检查，但这之后服务是否还活着没人管。
+# 这个 workflow 补上那个盲区：从 runner（与被测服务在同一内网）定时探活，
+# 连续失败就让 job 变红 → GitHub 自动发失败邮件（这条通路已经验证过能收到）。
+#
+# 三个已知局限，别当它是万能的：
+#   1. runner 和被测服务在同一台机器上。整机宕机时 runner 一起挂，
+#      job 只会一直排队 pending 而不是报失败——这种场景需要外部探针。
+#   2. GitHub 的 schedule 最小粒度是 5 分钟，高峰期还会延迟几分钟，
+#      不是秒级监控，用来发现"服务持续不可用"够用。
+#   3. 私有仓库连续 60 天无提交活动，schedule 会被自动暂停。
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: uptime-check
+  cancel-in-progress: false
+
+jobs:
+  health:
+    name: 可用性探测
+    runs-on: self-hosted
+    steps:
+      - name: 探测健康接口
+        run: |
+          URL="${HEALTHCHECK_URL:-http://127.0.0.1:8080/api/v1/docker-deploy/health}"
+          echo "目标: $URL"
+
+          # 连续 3 次（约 20 秒）都失败才判定不可用：
+          # 单次失败可能只是重启瞬间或一次网络抖动，不该半夜把人叫起来。
+          for i in 1 2 3; do
+            code="$(curl -sS -m 5 -o /tmp/uptime-body.json -w '%{http_code}' "$URL" 2>/dev/null || true)"
+            if [ -z "$code" ]; then code="000"; fi
+            body="$(cat /tmp/uptime-body.json 2>/dev/null || true)"
+
+            healthy=0
+            if [ "$code" = "200" ] \
+              && printf '%s' "$body" | grep -Eq '"status": *"ok"' \
+              && ! printf '%s' "$body" | grep -Eq '"status": *"error"'; then
+              healthy=1
+            fi
+
+            if [ "$healthy" = "1" ]; then
+              echo "第 ${i}/3 次通过（HTTP ${code}）"
+              exit 0
+            fi
+
+            echo "第 ${i}/3 次未通过：HTTP ${code}"
+            sleep 10
+          done
+
+          echo "::error::服务连续 3 次健康检查失败: $URL"
+          echo "----- 最后一次响应 -----"
+          printf '%s\n' "${body:-空}" | head -c 800
+          echo
+          echo "----- 排查建议 -----"
+          echo "cd /opt/enterprise-ai-agent"
+          echo "docker compose -f production/docker-compose.yml ps -a"
+          echo "cat .active_slot && tail -50 deploy.log"
+          exit 1
