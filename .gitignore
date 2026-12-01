@@ -55,6 +55,8 @@ docker-compose.override.yml
 # 蓝绿：当前活跃色 + nginx 流量开关（都是运行时状态，由脚本生成）
 .active_slot
 deploy/production/active_upstream.conf
+# init.sql 指纹（preflight-db.sh 维护，用于检测"改了但不生效"）
+.db_schema_checksum
 deploy.log
 
 # ---------- 本地工具产物 ----------

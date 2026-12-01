@@ -168,6 +168,7 @@ jobs:
             --exclude='.current_release.prev' \
             --exclude='.last_failed_release' \
             --exclude='.active_slot' \
+            --exclude='.db_schema_checksum' \
             --exclude='deploy.log' \
             --exclude='active_upstream.conf' \
             --exclude='logs' \
