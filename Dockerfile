@@ -23,6 +23,10 @@ RUN set -eux; \
     done; \
     apt-get update; \
     apt-get upgrade -y --no-install-recommends; \
+    if dpkg -s python3-setuptools >/dev/null 2>&1; then \
+        echo ">>> 卸载 Debian 系统级 setuptools（带 CVE-2025-47273）"; \
+        apt-get remove -y --no-install-recommends python3-setuptools; \
+    fi; \
     rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
@@ -34,8 +38,17 @@ ARG PIP_INDEX_URL=https://pypi.org/simple
 
 # setuptools 也要升：基础镜像自带 70.3.0，带 CVE-2025-47273（PackageIndex 路径穿越）。
 # 运行时其实用不到它（只装 wheel，不现场构建包），但 trivy 扫到就会算 HIGH。
+#
+# 注意：pip upgrade 只替换它自己安装目录下的那份。实测升级到 84.2.1 之后扫描仍报
+# 70.3.0，说明镜像里还有第二套（已在上面 apt 层卸掉 Debian 系统级那份）。最后那段
+# find 会把每个 setuptools 的位置和版本打进构建日志——万一还有第三处，直接从日志
+# 就能看出来，不用再猜。
 RUN pip install --upgrade pip setuptools -i ${PIP_INDEX_URL} \
-    && pip install -r requirements.txt -i ${PIP_INDEX_URL}
+    && pip install -r requirements.txt -i ${PIP_INDEX_URL} \
+    && echo "=== 镜像内所有 setuptools 安装位置 ===" \
+    && for d in $(find / -xdev -name 'setuptools-*.dist-info' -o -xdev -name 'setuptools.egg-info' 2>/dev/null); do \
+           printf '%s  @  %s\n' "$(sed -n 's/^Version: *//p' "$d/METADATA" 2>/dev/null || echo '?')" "$d"; \
+       done
 
 COPY app ./app
 COPY deploy ./deploy
