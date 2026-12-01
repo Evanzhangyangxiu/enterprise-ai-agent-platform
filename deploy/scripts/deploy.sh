@@ -69,9 +69,12 @@ if ! docker compose -f "$COMPOSE_FILE" pull api 2>&1 | tee -a "$APP_DIR/deploy.l
 fi
 
 # 3. 启动/更新容器
+#    up -d 会同步等待 depends_on 的 service_healthy：新版本 api 若通不过健康检查，
+#    nginx 就一直等不到依赖，compose 会在等待超时后整条命令失败。
+#    这里把输出 tee 进日志，否则这段"为什么启动失败"的关键信息只留在 CI 控制台。
 log "启动容器..."
-if ! docker compose -f "$COMPOSE_FILE" up -d; then
-    abort_with_rollback "容器启动失败"
+if ! docker compose -f "$COMPOSE_FILE" up -d 2>&1 | tee -a "$APP_DIR/deploy.log"; then
+    abort_with_rollback "容器启动失败（常见原因：新版本 api 未通过健康检查，nginx 依赖因此等不到）"
 fi
 
 # 4. 健康检查（外部探活，不通过就回滚）
