@@ -9,9 +9,21 @@ ENV PIP_NO_CACHE_DIR=1
 
 WORKDIR /app
 
-# 说明：容器健康检查由 deploy/scripts/docker-healthcheck.py 用 Python 标准库实现，
-# 不依赖 curl / netcat，因此这里不再 apt-get，可避开 Debian 源不可达导致的构建失败，
-# 同时缩小镜像、减少攻击面。若确需在镜像内使用 curl，请先把 sources 换成国内镜像源。
+# ---- 系统层补丁 ----
+# 之前为了避开 Debian 源不可达，这里完全不跑 apt。但 trivy 会扫 debian 包的 CVE，
+# 基础镜像里的 libzstd1 等系统库会随上游发布修复版本，不升级就一直带着 HIGH。
+# 所以改成"换国内源 → 只做 upgrade（不装新包）→ 清缓存"，保持不额外引入包的原则。
+ARG DEBIAN_MIRROR=mirrors.tuna.tsinghua.edu.cn
+RUN set -eux; \
+    for f in /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources; do \
+        if [ -f "$f" ]; then \
+            sed -i -e "s|deb.debian.org|${DEBIAN_MIRROR}|g" \
+                   -e "s|security.debian.org|${DEBIAN_MIRROR}|g" "$f" || true; \
+        fi; \
+    done; \
+    apt-get update; \
+    apt-get upgrade -y --no-install-recommends; \
+    rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
 
@@ -20,7 +32,9 @@ COPY requirements.txt .
 # 生产/CI 环境保持默认官方源即可，无需改代码。
 ARG PIP_INDEX_URL=https://pypi.org/simple
 
-RUN pip install --upgrade pip -i ${PIP_INDEX_URL} \
+# setuptools 也要升：基础镜像自带 70.3.0，带 CVE-2025-47273（PackageIndex 路径穿越）。
+# 运行时其实用不到它（只装 wheel，不现场构建包），但 trivy 扫到就会算 HIGH。
+RUN pip install --upgrade pip setuptools -i ${PIP_INDEX_URL} \
     && pip install -r requirements.txt -i ${PIP_INDEX_URL}
 
 COPY app ./app
