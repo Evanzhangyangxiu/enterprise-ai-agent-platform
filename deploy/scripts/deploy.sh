@@ -33,9 +33,9 @@ fi
 
 export IMAGE_TAG API_IMAGE
 
-# 2. 拉取新镜像
-log "拉取镜像..."
-if ! docker compose -f "$COMPOSE_FILE" pull api; then
+# 2. 拉取新镜像（把 pull 的原始输出也写进日志，便于排查认证/网络问题）
+log "拉取镜像: $API_IMAGE:$IMAGE_TAG"
+if ! docker compose -f "$COMPOSE_FILE" pull api 2>&1 | tee -a "$APP_DIR/deploy.log"; then
     log "错误: 镜像拉取失败"
     ./scripts/rollback.sh || true
     exit 1

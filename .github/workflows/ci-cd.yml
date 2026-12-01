@@ -116,6 +116,10 @@ jobs:
     needs: build-and-push
     if: github.event_name == 'push'
     runs-on: self-hosted
+    # 拉取 GHCR 私有镜像需要 packages: read
+    permissions:
+      contents: read
+      packages: read
     env:
       IMAGE: ${{ needs.build-and-push.outputs.image }}
       TAG: ${{ needs.build-and-push.outputs.tag }}
@@ -157,6 +161,11 @@ jobs:
             deploy/ "$APP_DIR"/
           chmod +x "$APP_DIR"/scripts/*.sh
           ls -la "$APP_DIR"
+
+      - name: 登录 GHCR（拉取私有镜像）
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | \
+            docker login "$REGISTRY" -u "${{ github.actor }}" --password-stdin
 
       - name: 执行部署
         run: |
