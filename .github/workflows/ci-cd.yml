@@ -30,10 +30,14 @@ jobs:
 
       - name: 语法检查 + 依赖安装 + 冒烟测试
         run: |
+          # 关键：容器内是 root，不能让 .pyc 落到挂载的 workspace 里，
+          # 否则属主变成 root，下一个 job 的 checkout 清理会因 EACCES 失败。
+          # PYTHONPYCACHEPREFIX 把字节码缓存重定向到容器内的 /tmp。
           docker run --rm \
             -v "$PWD":/src \
             -w /src \
             -v ci-pip-cache:/root/.cache/pip \
+            -e PYTHONPYCACHEPREFIX=/tmp/pyc \
             python:3.12-slim \
             sh -c "
               set -e
